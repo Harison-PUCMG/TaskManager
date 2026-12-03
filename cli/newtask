@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""newtask — cria tarefas no TaskManager pela linha de comando (via sync na nuvem).
+
+  newtask "Minha tarefa"                          início e fim = hoje
+  newtask "Minha tarefa" -s 2026-12-03 -e 2026-12-10
+  newtask "Minha tarefa" -s 3 -d 10               dia 3 do mês atual, durando 10 dias
+
+Configuração (variáveis de ambiente, ou ~/.config/taskflow/config.json):
+  TASKFLOW_URL  endereço do app, ex.: https://meu-app.vercel.app
+  TASKFLOW_KEY  chave de sincronização (a mesma do app: Sincronizar → Nuvem)
+Depois, abra/sincronize o app para a tarefa aparecer.
+"""
+import argparse, calendar, json, os, random, string, sys, time, urllib.request, urllib.error
+from datetime import date, datetime, timedelta, timezone
+
+TZ = timezone(timedelta(hours=-3))  # o app trabalha em GMT-3
+
+
+def die(msg):
+    sys.exit(f"newtask: {msg}")
+
+
+def load_config():
+    cfg = {}
+    path = os.path.expanduser("~/.config/taskflow/config.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            cfg = json.load(f)
+    url = os.environ.get("TASKFLOW_URL") or cfg.get("url")
+    key = os.environ.get("TASKFLOW_KEY") or cfg.get("key")
+    if not url or not key:
+        die("defina TASKFLOW_URL e TASKFLOW_KEY (ou ~/.config/taskflow/config.json com {\"url\":..., \"key\":...})")
+    return url.rstrip("/") + "/api/sync", key
+
+
+def api(url, key, method="GET", files=None):
+    data = json.dumps({"files": files}).encode() if files else None
+    headers = {"X-Sync-Key": key, "User-Agent": "newtask-cli"}
+    if data:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.load(e).get("error", "")
+        except Exception:
+            msg = ""
+        die(f"HTTP {e.code} {msg}")
+    except urllib.error.URLError as e:
+        die(f"falha de conexão: {e.reason}")
+
+
+def parse_start(s, today):
+    if s is None:
+        return today
+    if s.isdigit():
+        d = int(s)
+        if not 1 <= d <= calendar.monthrange(today.year, today.month)[1]:
+            die(f"dia {d} inválido para {today:%m/%Y}")
+        return today.replace(day=d)
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        die(f"data inválida: {s} (use yyyy-mm-dd ou só o dia)")
+
+
+def gen_id():
+    def b36(n):
+        a = string.digits + string.ascii_lowercase
+        out = ""
+        while n:
+            n, r = divmod(n, 36)
+            out = a[r] + out
+        return out or "0"
+    rnd = "".join(random.choices(string.digits + string.ascii_lowercase, k=5))
+    return f"task_{b36(int(time.time() * 1000))}_{rnd}"
+
+
+def main():
+    p = argparse.ArgumentParser(description="Cria uma tarefa no TaskManager.")
+    p.add_argument("title", help="título da tarefa")
+    p.add_argument("-s", "--start", help="início: yyyy-mm-dd ou só o dia do mês atual")
+    p.add_argument("-e", "--end", help="término: yyyy-mm-dd")
+    p.add_argument("-d", "--duration", type=int, help="duração em dias (1 = só o dia de início)")
+    p.add_argument("-D", "--description", default="", help="descrição")
+    p.add_argument("-p", "--priority", choices=["high", "medium", "low"], default="medium")
+    a = p.parse_args()
+
+    title = a.title.strip()
+    if not title:
+        die("título vazio")
+    if a.end and a.duration is not None:
+        die("use -e ou -d, não os dois")
+    today = datetime.now(TZ).date()
+    start = parse_start(a.start, today)
+    if a.end:
+        try:
+            end = date.fromisoformat(a.end)
+        except ValueError:
+            die(f"data inválida: {a.end}")
+    elif a.duration is not None:
+        if a.duration < 1:
+            die("duração deve ser >= 1")
+        end = start + timedelta(days=a.duration - 1)
+    else:
+        end = start
+    if end < start:
+        die("o término é anterior ao início")
+
+    url, key = load_config()
+    remote = api(url, key)
+    files = remote.get("files") or {}
+    tasks = json.loads(files["taskflow.json"]["content"]) if "taskflow.json" in files else []
+    tombs = files.get("taskflow.deleted.json", {}).get("content", "[]")
+
+    now = datetime.now(TZ).isoformat(timespec="milliseconds")
+    tasks.append({
+        "id": gen_id(), "title": title, "description": a.description, "status": "To Do",
+        "startDate": start.isoformat(), "endDate": end.isoformat(),
+        "priority": a.priority, "order": None, "pinned": False, "parentId": None,
+        "recurrence": None, "hiddenUntil": None, "lastCompletedAt": None,
+        "createdAt": now, "modifiedAt": now,
+    })
+    api(url, key, "PUT", {
+        "taskflow.json": {"content": json.dumps(tasks, indent=2, ensure_ascii=False)},
+        "taskflow.deleted.json": {"content": tombs},
+    })
+    print(f"✓ \"{title}\"  {start} → {end}")
+
+
+if __name__ == "__main__":
+    main()
